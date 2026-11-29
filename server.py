@@ -121,10 +121,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._draw(body)
             if path == "/api/branch":
                 return self._branch(body)
+            if path == "/api/recompute":
+                return self._recompute(body)
+            if path == "/api/control":
+                return self._control(body)
             if path == "/api/test":
                 return self._test(body)
-        except sc.LLMError as e:
-            return self._json({"ok": False, "error": str(e)})
         except Exception as e:  # 兜底，前端永远拿到结构化错误
             return self._json({"ok": False, "error": "%s: %s" % (type(e).__name__, e)})
 
@@ -173,7 +175,10 @@ class Handler(BaseHTTPRequestHandler):
             panel.get("index", 0),
             int(time.time() * 1000) % 100000,
         )
-        prompt = body.get("prompt") or sc.build_image_prompt(story, panel)
+        # 服务端按当前剧本重新编译，避免前端持有一个过期提示词
+        prompt = sc.compile_panel_prompt(
+            story, panel, story.get("withCards", True), story.get("style")
+        )
 
         # 视觉锚点：第 1 格当定妆照，后续格做 image-to-image 参考
         ref_path = None
@@ -183,6 +188,21 @@ class Handler(BaseHTTPRequestHandler):
 
         url, anchored = sc.generate_image(prompt, name, ref_path=ref_path)
         return self._json({"ok": True, "url": url, "prompt": prompt, "anchored": anchored})
+
+    def _recompute(self, body):
+        story = body.get("story") or {}
+        if not isinstance(story.get("panels"), list) or not story["panels"]:
+            return self._json({"ok": False, "error": "缺少分镜数据"}, 400)
+        sc.recompute_story(story)
+        return self._json({"ok": True, "story": story})
+
+
+    def _control(self, body):
+        story = body.get("story") or {}
+        if not isinstance(story.get("panels"), list) or not story["panels"]:
+            return self._json({"ok": False, "error": "缺少分镜数据"}, 400)
+        control = sc.build_control_story(story)
+        return self._json({"ok": True, "story": control})
 
     def _branch(self, body):
         data = sc.plan_branch(body.get("story") or {}, body.get("branch") or {})

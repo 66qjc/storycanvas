@@ -12,6 +12,7 @@ StoryCanvas 核心逻辑层
    统一组装，保证同一项目内所有画面共享同一套视觉语法。
 """
 
+import copy
 import json
 import os
 import re
@@ -228,24 +229,64 @@ def compile_panel_prompt(story, panel, with_cards=True, style_key=None):
     return " ".join(p for p in parts if p)
 
 
-def recompute_prompts(story):
-    """按当前设定卡与风格，重算全部画面的提示词（改卡后一键生效）。"""
-    for panel in story.get("panels", []):
-        panel["imagePrompt"] = compile_panel_prompt(
+def iter_story_panels(story):
+    """主线分镜 + 已选定分支的续写分镜，统一遍历。"""
+    for panel in story.get("panels") or []:
+        yield panel
+    for panel in (story.get("_branchDone") or {}).get("panels") or []:
+        yield panel
+
+
+def recompute_prompts(story, mark_stale=False):
+    """按当前设定卡与风格，重算全部画面的提示词（改卡后一键生效）。
+
+    mark_stale=True 时，已出图且提示词变化的格子标记 _stale，
+    供前端提示"待重画"，旧图保留。
+    """
+    for panel in iter_story_panels(story):
+        old = panel.get("imagePrompt")
+        new = compile_panel_prompt(
             story, panel, story.get("withCards", True), story.get("style")
         )
+        panel["imagePrompt"] = new
+        if mark_stale and panel.get("image") and old and old != new:
+            panel["_stale"] = True
     return story
 
 
 def rebuild_summary(story):
     """滚动剧情摘要：每格一句，作为跨轮次的长期记忆。"""
     lines = []
-    for p in story.get("panels", []):
+    for p in story.get("panels") or []:
         beat = (p.get("beat") or p.get("action") or "").strip()
         if beat:
             lines.append("%d. %s" % (p.get("index", 0), beat))
     story["summary"] = "；".join(lines)
     return story
+
+
+def recompute_story(story):
+    """剧本编辑后统一重建摘要与全部提示词（含已选分支）。"""
+    rebuild_summary(story)
+    return recompute_prompts(story, mark_stale=True)
+
+
+def build_control_story(story):
+    """同剧本对照组：只关闭角色卡，场景/动作/镜头/对白与主线完全一致。"""
+    control = copy.deepcopy(story)
+    control["id"] = "%s_nocard" % (story.get("id") or "story")
+    control["withCards"] = False
+    control["characters"] = []
+    control["_controlOf"] = story.get("id")
+    control.pop("_branchDone", None)
+    control.pop("_demo", None)
+    for panel in control.get("panels") or []:
+        for key in ("image", "_anchored", "_stale", "_error"):
+            panel.pop(key, None)
+        panel["_state"] = "idle"
+    rebuild_summary(control)
+    recompute_prompts(control)
+    return control
 
 
 # ---------------------------------------------------------------- 生成流程

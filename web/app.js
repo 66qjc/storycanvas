@@ -19,7 +19,9 @@ const state = {
   demo: [],
   caseIndex: 0,
   story: null,
-  theme: '',
+  controlStory: null,
+  lastBatch: null,
+  editing: false,
   style: 'japanese',
   withCards: true,
   busy: false,
@@ -168,6 +170,8 @@ function bindEvents() {
   el('cardToggle').addEventListener('change', (e) => { state.withCards = e.target.checked; });
 
   el('stage').addEventListener('click', onStageClick);
+  el('stage').addEventListener('input', onStageInput);
+  el('stage').addEventListener('change', onStageInput);
 }
 
 /* ------------------------------------------------------------------ 设置 */
@@ -250,15 +254,13 @@ async function generate() {
     });
     state.story = plan.story;
     state.theme = theme;
+    state.controlStory = null;
+    state.lastBatch = null;
     state.story.panels.forEach((p) => { p._state = 'idle'; });
+    state.editing = true;
     render();
-
-    for (let i = 0; i < state.story.panels.length; i++) {
-      setText('绘制第 ' + (i + 1) + ' 格…');
-      await drawPanel(state.story, i);
-    }
     setText('生成分镜');
-    toast('四格成稿。可以点下方分支，继续往下写。');
+    toast('剧本已生成。先改角色、对白和分镜，再点「确认并绘制」。');
   } catch (e) {
     toast('生成失败：' + e.message, 6000);
     setText('生成分镜');
@@ -273,9 +275,9 @@ async function drawPanel(story, idx) {
   const panel = story.panels[idx];
   if (!panel) return;
   panel._state = 'drawing';
-  updatePanelMedia(story, idx);
+  updatePanelMedia(story, idx, { branch: false });
   try {
-    const body = { story, panel, prompt: panel.imagePrompt };
+    const body = { story, panel };
     // 第 1 格是定妆照，后续格拿它做视觉锚点（关闭设定卡时不做锚定）
     if (story.withCards && idx > 0 && story.panels[0] && story.panels[0].image) {
       body.refUrl = story.panels[0].image;
@@ -283,13 +285,14 @@ async function drawPanel(story, idx) {
     const r = await api('/api/draw', body);
     panel.image = r.url;
     panel._anchored = !!r.anchored;
+    panel._stale = false;
     panel._state = 'idle';
   } catch (e) {
     panel._state = 'error';
     panel._error = e.message;
     toast('第 ' + (idx + 1) + ' 格绘制失败：' + e.message, 6000);
   }
-  updatePanelMedia(story, idx);
+  updatePanelMedia(story, idx, { branch: false });
 }
 
 /* ------------------------------------------------------------------ 渲染 */
@@ -306,27 +309,33 @@ function render() {
   }
 
   const demoCase = state.demo[state.caseIndex];
-  const canCompare = !!(demoCase && demoCase.withoutCards && demoCase.withCards);
   const isDemo = story._demo === true;
+  const demoPair = isDemo && !!(demoCase && demoCase.withoutCards && demoCase.withCards);
+  const canCompare = demoPair || !!state.controlStory;
+  const canControl = !isDemo && !!state.cfg.hasKey && !!(story.panels || []).some((p) => p.image);
 
-  let html = storyHeadHTML(story, { canCompare, isDemo });
+  const useControl = !!state.controlStory;
+  const left = useControl ? story : (demoPair ? demoCase.withCards : story);
+  const right = useControl ? state.controlStory : demoCase.withoutCards;
+  let html = storyHeadHTML(story, { canCompare, isDemo, canControl });
 
-  if (state.compare && canCompare) {
+  if (state.editing) {
+    html += scriptEditorHTML(story);
+  } else if (state.compare && canCompare) {
     html += `<div class="compare-grid">
-      ${compareColumn(demoCase.withCards, true)}
-      ${compareColumn(demoCase.withoutCards, false)}
+      ${compareColumn(left, true)}
+      ${compareColumn(right, false)}
     </div>`;
   } else {
-    html += `<div class="panels">${story.panels.map((p, i) => panelHTML(story, p, i)).join('')}</div>`;
+    html += `<div class="panels main-panels">${story.panels.map((p, i) => panelHTML(story, p, i)).join('')}</div>`;
     html += branchesHTML(story);
     if (story._branchDone) html += branchResultHTML(story);
   }
 
   stage.innerHTML = html;
-  document.body.classList.toggle('comparing', state.compare && canCompare);
-  renderRail(state.compare && canCompare ? demoCase.withCards : story);
+  document.body.classList.toggle('comparing', state.compare && canCompare && !state.editing);
+  renderRail(state.compare && canCompare && !state.editing ? left : story);
 }
-
 function emptyStateHTML() {
   return `<div class="empty" id="emptyState">
     <div class="empty-frame">
@@ -347,17 +356,27 @@ function storyHeadHTML(story, opts = {}) {
   const tools = [];
   tools.push('<button class="mini-btn" data-act="prompt-all" type="button">查看提示词</button>');
   tools.push('<button class="mini-btn" data-act="export" type="button">导出 JSON</button>');
-  if (opts.canCompare) {
+  tools.push(`<button class="mini-btn" data-act="edit-toggle" type="button">${state.editing ? '退出编辑' : '编辑剧本'}</button>`);
+  if (opts.canCompare && !state.editing) {
     tools.push(`<button class="mini-btn" data-act="compare" type="button">${state.compare ? '退出对比' : '对比：有 / 无设定卡'}</button>`);
   }
-  if (state.demo.length > 1 && opts.isDemo) {
+  if (opts.canControl && !state.editing) {
+    tools.push(`<button class="mini-btn" data-act="control" type="button"${state.busy ? ' disabled' : ''}>${state.controlStory ? '重新生成对照组' : '生成对照组（同剧本）'}</button>`);
+  }
+  if (state.demo.length > 1 && opts.isDemo && !state.editing) {
     tools.push(`<button class="mini-btn" data-act="next-demo" type="button">换一个短故事</button>`);
   }
+  const pending = (story.panels || []).filter((p) => !p.image || p._stale).length;
+  const batch = state.lastBatch
+    ? `<p class="draw-stat">本批绘制 ${state.lastBatch.drawn} / ${state.lastBatch.total} 格，节省 ${state.lastBatch.total - state.lastBatch.drawn} 次出图调用。</p>`
+    : '';
+  const mode = story._demo ? '预生成演示 · ' : '';
   return `<div class="story-head">
-    <p class="kicker">${story.withCards ? '角色设定卡已锁定' : '对照组 · 无设定卡'} · ${styleLabel(story.style)}</p>
+    <p class="kicker">${mode}${story.withCards ? '角色设定卡已锁定' : '对照组 · 无设定卡'} · ${styleLabel(story.style)}${pending ? ' · ' + pending + ' 格待绘制' : ''}</p>
     <h2>${esc(story.title)}</h2>
     <p class="logline">${esc(story.logline || '')}</p>
     <div class="story-tools">${tools.join('')}</div>
+    ${batch}
   </div>`;
 }
 
@@ -375,18 +394,22 @@ function cleanField(v) {
   return /^(none|no clothes|n\/a|-)$/i.test(s) ? '' : s;
 }
 
-function panelHTML(story, panel, i, compact) {
+function panelHTML(story, panel, i, opts = {}) {
+  const compact = !!opts.compact;
+  const scope = opts.scope || (opts.branch ? 'branch' : 'main');
+  const num = panel.index || i + 1;
   const drawing = panel._state === 'drawing';
   const err = panel._state === 'error';
+  const stale = panel._stale && panel.image;
   let media = '';
   if (panel.image) {
-    media = `<img src="${esc(panel.image)}" alt="第 ${i + 1} 格" loading="lazy">`;
+    media = `<img src="${esc(panel.image)}" alt="第 ${num} 格" loading="lazy">`;
   } else if (drawing) {
-    media = `<div class="panel-skeleton">正在绘制第 ${i + 1} 格<br><small>角色锁已注入提示词</small></div>`;
+    media = `<div class="panel-skeleton">正在绘制第 ${num} 格<br><small>角色锁已注入提示词</small></div>`;
   } else if (err) {
     media = `<div class="panel-skeleton" style="animation:none;background:#f3e2dc">
       <div>绘制失败<br><small>${esc(panel._error || '')}</small><br>
-      <button class="mini-btn" data-act="retry" data-idx="${i}" style="margin-top:8px">重试本格</button></div></div>`;
+      <button class="mini-btn" data-act="retry" data-idx="${i}" data-scope="${scope}" style="margin-top:8px">重试本格</button></div></div>`;
   } else {
     media = `<div class="panel-skeleton">待绘制</div>`;
   }
@@ -402,23 +425,28 @@ function panelHTML(story, panel, i, compact) {
 
   const sfx = panel.sfx ? `<div class="sfx">${esc(panel.sfx)}</div>` : '';
 
-  return `<figure class="panel" data-idx="${i}">
+  return `<figure class="panel" data-idx="${i}" data-scope="${scope}">
     <div class="panel-media">
-      <span class="panel-index">${String(panel.index || i + 1).padStart(2, '0')}</span>
+      <span class="panel-index">${String(num).padStart(2, '0')}</span>
       ${panel._anchored ? '<span class="anchor-tag">锚定 p1</span>' : ''}
+      ${stale ? '<span class="stale-tag">待重画</span>' : ''}
       ${media}${bubbles}${sfx}
     </div>
     ${compact ? '' : `<figcaption class="panel-foot">
       <span class="cam">${esc(panel.camera || panel.beat || '')}</span>
-      <button data-act="panel-prompt" data-idx="${i}" type="button">prompt</button>
+      <span class="panel-actions">
+        <button data-act="redraw" data-idx="${i}" data-scope="${scope}" type="button">${panel.image ? '重画本格' : '绘制本格'}</button>
+        <button data-act="panel-prompt" data-idx="${i}" data-scope="${scope}" type="button">prompt</button>
+      </span>
     </figcaption>`}
   </figure>`;
 }
 
 function compareColumn(story, on) {
+  const scope = story === state.story ? (state.controlStory ? 'main' : 'control') : 'control';
   return `<div class="compare-col ${on ? 'on' : 'off'}">
     <header><span>${on ? '开启角色设定卡' : '关闭角色设定卡'}</span><span>对白相同 · 只看人物</span></header>
-    <div class="panels">${story.panels.map((p, i) => panelHTML(story, p, i, true)).join('')}</div>
+    <div class="panels compare-panels">${story.panels.map((p, i) => panelHTML(story, p, i, { compact: true, scope })).join('')}</div>
   </div>`;
 }
 
@@ -447,7 +475,7 @@ function branchResultHTML(story) {
   const b = story._branchDone;
   return `<section class="branch-result">
     <div class="branch-result-head"><span class="dot"></span>你选了：${esc(b.label)}${b.ending ? ' · ' + esc(b.ending) : ''}</div>
-    <div class="panels">${(b.panels || []).map((p, i) => panelHTML(story, p, i, false)).join('')}</div>
+    <div class="panels branch-panels">${(b.panels || []).map((p, i) => panelHTML(story, p, i, { branch: true })).join('')}</div>
   </section>`;
 }
 
@@ -511,18 +539,276 @@ function colorOf(name) {
 
 /* ------------------------------------------------------------------ 面板局部刷新 */
 
-function updatePanelMedia(story, idx) {
-  const figs = document.querySelectorAll('.panel[data-idx="' + idx + '"]');
+function updatePanelMedia(story, idx, opts = {}) {
+  const scope = opts.scope || (opts.branch ? 'branch' : 'main');
+  const box = scope === 'branch' ? '.branch-panels' : scope === 'control' ? '.compare-col.off' : '.main-panels';
+  const figs = document.querySelectorAll(box + ' .panel[data-idx="' + idx + '"]');
+  const panel = scope === 'branch'
+    ? ((story._branchDone || {}).panels || [])[idx]
+    : story.panels[idx];
+  if (!panel) return;
   figs.forEach((fig) => {
     const old = fig.querySelector('.panel-media');
     const tmp = document.createElement('div');
-    tmp.innerHTML = panelHTML(story, story.panels[idx], idx);
+    tmp.innerHTML = panelHTML(story, panel, idx, { scope });
     const fresh = tmp.firstElementChild.querySelector('.panel-media');
-    if (fresh) old.replaceWith(fresh);
+    if (fresh && old) old.replaceWith(fresh);
   });
 }
 
+/* ------------------------------------------------------------------ 剧本编辑 */
+
+function setByPath(obj, path, value) {
+  const parts = path.split('.');
+  let cur = obj;
+  for (let i = 0; i < parts.length - 1; i++) {
+    const key = parts[i];
+    if (cur[key] == null) cur[key] = /^\d+$/.test(parts[i + 1]) ? [] : {};
+    cur = cur[key];
+  }
+  cur[parts[parts.length - 1]] = value;
+}
+
+function splitList(s) {
+  return String(s || '').split(/[,，、]/).map((x) => x.trim()).filter(Boolean);
+}
+
+function onStageInput(e) {
+  const field = e.target.closest('[data-edit]');
+  if (!field || !state.story) return;
+  let value = field.value;
+  if (field.dataset.type === 'list') value = splitList(value);
+  setByPath(state.story, field.dataset.edit, value);
+  if (state.controlStory) {
+    state.controlStory = null;
+    state.compare = false;
+    toast('剧本已修改，原对照组失效；需要时重新生成。');
+  }
+}
+
+
+function editArea(label, path, value, rows = 2, cls = '') {
+  return `<label class="edit-field ${cls}"><span>${label}</span><textarea rows="${rows}" data-edit="${path}">${esc(value)}</textarea></label>`;
+}
+
+function bubbleOptions(cur) {
+  const types = [
+    ['speech', '对白'],
+    ['thought', '心理'],
+    ['narration', '旁白'],
+    ['shout', '呐喊'],
+  ];
+  return types.map(([v, label]) =>
+    `<option value="${v}"${(cur || 'speech') === v ? ' selected' : ''}>${label}</option>`
+  ).join('');
+}
+
+function scriptEditorHTML(story) {
+  const chars = story.characters || [];
+  const charBlocks = chars.map((c, ci) => `
+    <article class="char-editor">
+      <header><span>角色 ${ci + 1}</span><b>${esc(c.name || '未命名')}</b></header>
+      <div class="editor-grid">
+        ${editField('姓名', `characters.${ci}.name`, c.name)}
+        ${editField('身份', `characters.${ci}.role`, c.role)}
+        ${editField('年龄 (en)', `characters.${ci}.age`, c.age)}
+        ${editArea('面部 (en)', `characters.${ci}.face`, c.face, 2)}
+        ${editArea('发型 (en)', `characters.${ci}.hair`, c.hair, 2)}
+        ${editArea('服装 (en)', `characters.${ci}.outfit`, c.outfit, 2)}
+        ${editField('道具 (en)', `characters.${ci}.prop`, c.prop)}
+        ${editField('色板 (en)', `characters.${ci}.palette`, c.palette)}
+      </div>
+    </article>`).join('');
+
+  const panelBlocks = story.panels.map((p, pi) => `
+    <article class="panel-editor">
+      <header><span>第 ${pi + 1} 格</span><b>${esc(p.beat || '')}</b></header>
+      <div class="editor-grid">
+        ${editArea('剧情动作', `panels.${pi}.beat`, p.beat, 2, 'wide')}
+        ${editArea('场景 (en)', `panels.${pi}.scene`, p.scene, 2)}
+        ${editArea('画面动作 (en)', `panels.${pi}.action`, p.action, 2)}
+        ${editField('镜头 (en)', `panels.${pi}.camera`, p.camera)}
+        ${editField('出场角色（顿号分隔）', `panels.${pi}.characters`, (p.characters || []).join('、'), { type: 'list' })}
+        ${editField('拟声词', `panels.${pi}.sfx`, p.sfx)}
+      </div>
+      <div class="dialogue-editor">
+        <div class="dialogue-head"><span>对白</span>
+          <button class="mini-btn" data-act="dlg-add" data-pi="${pi}" type="button">+ 加一句</button>
+        </div>
+        ${(p.dialogue || []).map((d, di) => `
+          <div class="dialogue-row">
+            <input data-edit="panels.${pi}.dialogue.${di}.speaker" value="${esc(d.speaker)}" placeholder="角色 / 旁白">
+            <select data-edit="panels.${pi}.dialogue.${di}.bubble">${bubbleOptions(d.bubble)}</select>
+            <input class="dlg-text" data-edit="panels.${pi}.dialogue.${di}.text" value="${esc(d.text)}" placeholder="对白内容">
+            <button class="icon-mini" data-act="dlg-del" data-pi="${pi}" data-di="${di}" type="button" title="删除这句">×</button>
+          </div>`).join('') || '<p class="hint">这一格没有对白。</p>'}
+      </div>
+    </article>`).join('');
+
+  return `<section class="script-editor">
+    <div class="editor-note">先改剧本，再出图：对白只影响文字层；角色与画面描述会重算提示词，已画的格子会标记「待重画」。</div>
+    <div class="editor-grid story-meta-editor">
+      ${editField('作品名', 'title', story.title)}
+      ${editField('基调', 'tone', story.tone)}
+      ${editArea('一句话梗概', 'logline', story.logline, 2, 'wide')}
+    </div>
+    <h3>角色设定卡 <span class="tag">${chars.length}</span></h3>
+    <div class="char-editor-list">${charBlocks || '<p class="hint">本作没有角色设定卡。</p>'}</div>
+    <h3>四格剧本</h3>
+    <div class="panel-editor-list">${panelBlocks}</div>
+    <div class="editor-actions">
+      <span class="hint">提示词 = 风格锁 + 角色锁 + 镜头 + 场景，由后端统一重编译。</span>
+      <div class="editor-actions-btns">
+        <button class="line-btn" data-act="recompute" type="button">保存并重算</button>
+        <button class="primary-btn" data-act="draw-pending" type="button">确认并绘制</button>
+      </div>
+    </div>
+  </section>`;
+}
+
+function editField(label, path, value, opts = {}) {
+  return `<label class="edit-field"><span>${label}</span><input data-edit="${path}"${opts.type ? ` data-type="${opts.type}"` : ''} value="${esc(value)}"></label>`;
+}
+
+async function saveRecompute() {
+  if (!state.story) return;
+  try {
+    const r = await api('/api/recompute', { story: state.story });
+    state.story = r.story;
+    render();
+    toast('提示词已按当前剧本重算');
+  } catch (e) {
+    toast('重算失败：' + e.message, 6000);
+  }
+}
+
+async function drawPending() {
+  const story = state.story;
+  if (!story || state.busy) return;
+  if (story._demo) {
+    toast('演示作品的图片是预生成的；接入模型后才能重画。');
+    return;
+  }
+  if (!state.cfg.hasKey) {
+    openSettings();
+    toast('绘制需要接入模型。没 Key 的话可以看内置演示。');
+    return;
+  }
+  try {
+    const r = await api('/api/recompute', { story });
+    state.story = r.story;
+  } catch (e) {
+    toast('重算提示词失败：' + e.message, 6000);
+    return;
+  }
+  state.editing = false;
+  render();
+  const target = state.story;
+  const total = target.panels.length;
+  const todo = target.panels
+    .map((p, i) => i)
+    .filter((i) => !target.panels[i].image || target.panels[i]._stale);
+  if (!todo.length) {
+    toast('所有格子都已有画稿。');
+    return;
+  }
+  state.busy = true;
+  let ok = 0;
+  let fail = 0;
+  try {
+    for (const i of todo) {
+      await drawPanel(target, i);
+      if (target.panels[i]._state === 'error') fail++; else ok++;
+    }
+    state.lastBatch = { drawn: todo.length, total };
+    const saved = total - todo.length;
+    toast(
+      fail
+        ? `绘制完成：${ok} 格成功，${fail} 格失败；本批 ${todo.length} 格，少画 ${saved} 格。`
+        : `绘制完成：本批 ${todo.length} / ${total} 格，节省 ${saved} 次出图调用。`,
+      6000
+    );
+  } finally {
+    state.busy = false;
+    render();
+  }
+}
+
+async function makeControl() {
+  if (state.busy) return;
+  const story = state.story;
+  if (!story || story._demo) return;
+  if (!state.cfg.hasKey) {
+    openSettings();
+    toast('对照组要真实出图，先接入模型。');
+    return;
+  }
+  const pending = (story.panels || []).filter((p) => !p.image || p._stale);
+  if (pending.length) {
+    toast('先把主线四格画完，再做同剧本对照。');
+    return;
+  }
+  state.busy = true;
+  try {
+    const r = await api('/api/control', { story });
+    state.controlStory = r.story;
+    state.compare = true;
+    render();
+    toast('正在绘制对照组：同一剧本，仅关闭角色设定卡。');
+    let ok = 0;
+    let fail = 0;
+    for (let i = 0; i < state.controlStory.panels.length; i++) {
+      await drawControlPanel(i);
+      if (state.controlStory.panels[i]._state === 'error') fail++; else ok++;
+    }
+    toast(
+      fail ? `对照组：${ok} 格成功，${fail} 格失败。` : '对照组完成：对白与分镜相同，仅提示词不同。',
+      6000
+    );
+  } catch (e) {
+    toast('对照组生成失败：' + e.message, 6000);
+  } finally {
+    state.busy = false;
+    render();
+  }
+}
+
+async function drawControlPanel(idx) {
+  const story = state.controlStory;
+  if (!story) return;
+  const panel = story.panels[idx];
+  if (!panel) return;
+  panel._state = 'drawing';
+  updatePanelMedia(story, idx, { scope: 'control' });
+  try {
+    const r = await api('/api/draw', { story, panel });
+    panel.image = r.url;
+    panel._anchored = !!r.anchored;
+    panel._stale = false;
+    panel._state = 'idle';
+  } catch (e) {
+    panel._state = 'error';
+    panel._error = e.message;
+    toast('对照组第 ' + (idx + 1) + ' 格失败：' + e.message, 6000);
+  }
+  updatePanelMedia(story, idx, { scope: 'control' });
+}
+
 /* ------------------------------------------------------------------ 操作 */
+
+function panelTarget(btn) {
+  const scope = btn.dataset.scope || 'main';
+  const i = Number(btn.dataset.idx);
+  if (scope === 'control') {
+    const story = state.controlStory;
+    return { panel: story && story.panels[i], idx: i, control: true };
+  }
+  if (scope === 'branch') {
+    const done = state.story._branchDone || {};
+    return { panel: (done.panels || [])[i], idx: i, branch: true };
+  }
+  return { panel: state.story.panels[i], idx: i, branch: false };
+}
 
 function onStageClick(e) {
   const btn = e.target.closest('[data-act]');
@@ -530,27 +816,71 @@ function onStageClick(e) {
   const act = btn.dataset.act;
 
   if (act === 'panel-prompt') {
-    const p = state.story.panels[Number(btn.dataset.idx)];
-    showPrompt(p.title || ('第 ' + (Number(btn.dataset.idx) + 1) + ' 格'), p.imagePrompt);
+    const t = panelTarget(btn);
+    if (t.panel) showPrompt('第 ' + (t.panel.index || t.idx + 1) + ' 格', t.panel.imagePrompt);
   } else if (act === 'prompt-all') {
-    const text = state.story.panels
-      .map((p) => '【第 ' + p.index + ' 格】\n' + (p.imagePrompt || ''))
-      .join('\n\n');
-    showPrompt('全部 ' + state.story.panels.length + ' 格', text);
+    const story = state.story;
+    const blocks = story.panels
+      .map((p) => '【第 ' + (p.index || '') + ' 格】\n' + (p.imagePrompt || ''));
+    const done = story._branchDone;
+    if (done) {
+      (done.panels || []).forEach((p) =>
+        blocks.push('【分支 · 第 ' + (p.index || '') + ' 格】\n' + (p.imagePrompt || ''))
+      );
+    }
+    if (state.controlStory) {
+      state.controlStory.panels.forEach((p) =>
+        blocks.push('【对照组 · 第 ' + (p.index || '') + ' 格】\n' + (p.imagePrompt || ''))
+      );
+    }
+    const label = '主线' + (done ? ' + 分支' : '') + (state.controlStory ? ' + 对照组' : '');
+    showPrompt(label, blocks.join('\n\n'));
   } else if (act === 'export') {
     exportJSON();
+  } else if (act === 'edit-toggle') {
+    state.editing = !state.editing;
+    render();
+  } else if (act === 'recompute') {
+    saveRecompute();
+  } else if (act === 'draw-pending') {
+    drawPending();
   } else if (act === 'compare') {
     state.compare = !state.compare;
     render();
+  } else if (act === 'control') {
+    makeControl();
   } else if (act === 'next-demo') {
     loadDemo((state.caseIndex + 1) % Math.max(1, state.demo.length));
-  } else if (act === 'retry') {
-    const i = Number(btn.dataset.idx);
-    drawPanel(state.story, i);
+  } else if (act === 'retry' || act === 'redraw') {
+    const t = panelTarget(btn);
+    if (!t.panel) return;
+    if (state.story._demo && !state.cfg.hasKey) {
+      toast('演示作品的图片是预生成的；接入模型后才能重画。');
+      return;
+    }
+    if (!state.cfg.hasKey) {
+      openSettings();
+      return;
+    }
+    if (t.control) drawControlPanel(t.idx);
+    else if (t.branch) drawPanelInBranch(state.story._branchDone, t.idx);
+    else drawPanel(state.story, t.idx);
+  } else if (act === 'dlg-add') {
+    const p = state.story.panels[Number(btn.dataset.pi)];
+    if (!p) return;
+    (p.dialogue = p.dialogue || []).push({ speaker: '', text: '', bubble: 'speech' });
+    render();
+  } else if (act === 'dlg-del') {
+    const p = state.story.panels[Number(btn.dataset.pi)];
+    if (p && p.dialogue) {
+      p.dialogue.splice(Number(btn.dataset.di), 1);
+      render();
+    }
   } else if (act === 'branch') {
     pickBranch(Number(btn.dataset.bi));
   }
 }
+
 
 function showPrompt(title, text) {
   el('promptText').textContent = '// ' + title + '\n\n' + (text || '（空）');
@@ -582,6 +912,7 @@ async function pickBranch(bi) {
       toast('这条分支在演示数据里没有预生成，换另一条看看');
       return;
     }
+    state.editing = false;
     story._branchDone = branch;
     render();
     document.querySelector('.branch-result')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -591,7 +922,8 @@ async function pickBranch(bi) {
   toast('正在续写这条分支…');
   try {
     const r = await api('/api/branch', { story, branch });
-    const panels = (r.panels || []).map((p, i) => Object.assign(p, { _state: 'idle', image: null }));
+    const panels = (r.panels || []).map((p, i) => Object.assign(p, { _state: 'idle', image: null, _stale: false }));
+    state.editing = false;
     story._branchDone = { label: branch.label, ending: r.ending, panels };
     render();
     for (let i = 0; i < panels.length; i++) {
@@ -604,6 +936,7 @@ async function pickBranch(bi) {
 
 async function drawPanelInBranch(done, idx) {
   const panel = done.panels[idx];
+  if (!panel) return;
   panel._state = 'drawing';
   refreshBranchPanel(idx);
   try {
@@ -613,6 +946,7 @@ async function drawPanelInBranch(done, idx) {
     const r = await api('/api/draw', body);
     panel.image = r.url;
     panel._anchored = !!r.anchored;
+    panel._stale = false;
     panel._state = 'idle';
   } catch (e) {
     panel._state = 'error';
@@ -622,12 +956,12 @@ async function drawPanelInBranch(done, idx) {
 }
 
 function refreshBranchPanel(idx) {
-  const box = document.querySelector('.branch-result .panels');
+  const box = document.querySelector('.branch-result .branch-panels');
   if (!box) return;
   const fig = box.children[idx];
   if (!fig) return;
   const tmp = document.createElement('div');
-  tmp.innerHTML = panelHTML(state.story, state.story._branchDone.panels[idx], idx);
+  tmp.innerHTML = panelHTML(state.story, state.story._branchDone.panels[idx], idx, { branch: true });
   fig.replaceWith(tmp.firstElementChild);
 }
 
@@ -643,7 +977,10 @@ function loadDemo(index, opts = {}) {
   const story = JSON.parse(JSON.stringify(c.withCards));
   story._demo = true;
   state.story = story;
+  state.controlStory = null;
+  state.lastBatch = null;
   state.compare = false;
+  state.editing = false;
   el('themeInput').value = story.theme || '';
   state.style = story.style || 'japanese';
   state.withCards = true;
