@@ -1,8 +1,12 @@
 {
+  "connectionMode": "shared",
   "baseUrl": "https://api.openai.com/v1",
   "apiKey": "",
   "chatModel": "gpt-4o-mini",
-  "imageModel": "gpt-image-1",
+  "imageBaseUrl": "https://api.openai.com/v1",
+  "imageApiKey": "",
+  "imageModel": "gpt-image-2.6-sunburst",
   "imageSize": "1024x1024",
+  "imageQuality": "",
   "port": 8777
 }

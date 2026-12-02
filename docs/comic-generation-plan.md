@@ -1,7 +1,7 @@
 # StoryCanvas 漫画质量提升实施路线
 
 > 依据：`docs/research-good-comic.md`（创作规则与评分表）、`docs/research-ai-comic.md`（AI 生成能力与一致性）。
-> 日期：2026-11-29。本文只做方案，不改代码。
+> 日期：2026-11-29。P0 已落地，P1 的角色参考资产、多参考图、跨页连续状态和页面级工作台已完成可验证 MVP；模型内部机制与真实能力探测仍按条件启用。
 
 ## 0. 结论
 
@@ -12,7 +12,28 @@
 3. **视觉一致性**：角色参考套件、多参考图、视觉 QA——收益中高，但依赖 provider 能力，必须探测与 A/B。
 4. **模型内部机制**：StoryDiffusion / DiffSensei / LoRA / ControlNet / bbox 控制——当前约束内**不可行**。
 
-已核实的一手事实：OpenAI 官方 deprecations 页写明 `gpt-image-1` 已于 **2026-10-23 shutdown**，本项目 `config.example.json` 与 README 仍以它为默认值，直连 OpenAI 会失败。来源：[OpenAI Deprecations](https://developers.openai.com/api/docs/deprecations)。
+已核实的一手事实：OpenAI 官方 deprecations 页写明 `gpt-image-1` 已于 **2026-10-23 shutdown**；本项目已把默认图像模型改为 `gpt-image-2.6-sunburst`，并在设置/接口中对过期模型给出警告。来源：[OpenAI Deprecations](https://developers.openai.com/api/docs/deprecations)。
+
+
+### 0.1 实施状态（2026-11-29）
+ 
+| 项 | 状态 | 落地位置 |
+| --- | --- | --- |
+| P0-1 schema + 校验 | 已完成 | `SYSTEM_PLAN`、`normalize_panel_meta()`、`validate_story()`；接口返回 `quality` |
+| P0-1 UI 拦截 | 已完成 | 质量面板；`errors` 阻止「确认并绘制」，`warnings` 仅提示 |
+| P0-2 Prompt Contract | 已完成 | `compile_panel_prompt()`：正向留白、焦点、景别/角度、连续状态和角色绑定 |
+| P0-3 默认模型 + 错误分类 | 已完成 | 默认模型、过期警告；仅端点/参数不支持时降级 |
+| P0-4 缓存 + 元数据 | 已完成 | 缓存 key 包含参考图集合；sidecar 记录实际使用列表和 notes |
+| P0-5 气泡版式 | 已完成 | `negativeSpace` 四角槽、对白预算和前端文字层 |
+| P1-1 角色参考资产 | MVP 已完成 | `referenceImages`、锁定语义、`referenceIds` 绑定和 `/api/draw` 的 `refUrls` |
+| P1-2 跨页连续状态 | MVP 已完成 | `pageIndex`、`continuity`、`characterStates`、`propStates` 和页面级生成按钮 |
+| P1-3 多参考图适配 | MVP 已完成 | OpenAI JSON edits 多图；单图服务返回实际降级结果 |
+| P1-4 能力探测 | 暂缓 | 需要用户显式触发真实 API 调用，避免无意产生费用 |
+
+验收记录：
+- `python -m unittest discover -s tests -v`：26 项离线回归全部通过，覆盖字段迁移、连续状态、角色参考绑定、多参考图缓存、路径安全、非法 URL、错误分类和服务降级。
+- `python -m py_compile storycanvas.py server.py tests/test_storycanvas.py` 与 `node --check web/app.js` 通过。
+- 本地 HTTP 入口返回首页和 `/api/demo`；浏览器检查确认离线演示显示页面分组、4 格完成状态、2 张角色卡和编辑态的分格参考图 ID 字段。
 
 ## 1. 可验收的质量目标
 

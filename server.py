@@ -25,14 +25,22 @@ import storycanvas as sc
 ROOT = os.path.dirname(os.path.abspath(__file__))
 WEB_DIR = os.path.join(ROOT, "web")
 DATA_DIR = os.path.join(ROOT, "data")
+HISTORY_DIR = os.path.join(DATA_DIR, "history")
 
 
 def safe_join(base, rel):
-    rel = rel.replace("\\", "/").lstrip("/")
-    target = os.path.normpath(os.path.join(base, rel))
-    if not target.startswith(os.path.normpath(base)):
+    """Resolve a relative path while enforcing the real base directory boundary."""
+    if not isinstance(rel, str):
         return None
-    return target
+    rel = rel.replace("\\", "/").lstrip("/")
+    base_real = os.path.realpath(base)
+    target_real = os.path.realpath(os.path.join(base_real, rel))
+    try:
+        if os.path.commonpath([base_real, target_real]) != base_real:
+            return None
+    except ValueError:
+        return None
+    return target_real
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -84,19 +92,36 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/":
             return self._file(os.path.join(WEB_DIR, "index.html"))
         if path == "/api/config":
-            cfg = sc.load_config()
+            return self._json(sc.config_status())
+        if path == "/api/image-options":
+            from urllib.parse import parse_qs
+
+            query = parse_qs(self.path.split("?", 1)[1]) if "?" in self.path else {}
+            model = (query.get("model") or [""])[0]
+            base = (query.get("imageBaseUrl") or query.get("baseUrl") or [""])[0]
+            profile = sc.image_profile(model, base)
             return self._json(
                 {
                     "ok": True,
-                    "baseUrl": cfg.get("baseUrl", ""),
-                    "chatModel": cfg.get("chatModel", ""),
-                    "imageModel": cfg.get("imageModel", ""),
-                    "imageSize": cfg.get("imageSize", "1024x1024"),
-                    "hasKey": bool(cfg.get("apiKey")),
+                    "imageOptions": sc.image_options(profile),
+                    "imageModelWarning": sc.image_model_warning(model),
                 }
             )
         if path == "/api/demo":
             return self._json({"ok": True, "stories": load_demo()})
+        if path == "/api/history":
+            return self._json({"ok": True, "items": history_list()})
+        if path.startswith("/api/history/"):
+            hid = re.sub(r"[^0-9A-Za-z_-]", "", path[len("/api/history/"):])
+            file_path = safe_join(HISTORY_DIR, hid + ".json") if hid else None
+            if not file_path or not os.path.isfile(file_path):
+                return self._json({"ok": False, "error": "历史记录不存在"}, 404)
+            try:
+                with open(file_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                return self._json({"ok": True, **data})
+            except Exception as e:
+                return self._json({"ok": False, "error": "历史记录读取失败：%s" % e}, 500)
         if path.startswith("/web/"):
             return self._file(safe_join(WEB_DIR, path[5:]))
         if path.startswith("/data/"):
@@ -127,6 +152,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._control(body)
             if path == "/api/test":
                 return self._test(body)
+            if path == "/api/history":
+                return self._save_history(body)
+            if path == "/api/history/delete":
+                return self._delete_history(body)
         except Exception as e:  # 兜底，前端永远拿到结构化错误
             return self._json({"ok": False, "error": "%s: %s" % (type(e).__name__, e)})
 
@@ -135,13 +164,23 @@ class Handler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------ 业务
     def _save_config(self, body):
         cfg = sc.load_config()
-        for key in ("baseUrl", "chatModel", "imageModel", "imageSize"):
-            if body.get(key):
+        mode = "separate" if body.get("connectionMode") == "separate" else "shared"
+        cfg["connectionMode"] = mode
+        for key in ("baseUrl", "chatModel", "imageModel", "imageSize", "imageQuality"):
+            if body.get(key) is not None:
                 cfg[key] = str(body[key]).strip()
         if body.get("apiKey"):
             cfg["apiKey"] = str(body["apiKey"]).strip()
+        if mode == "separate":
+            if body.get("imageBaseUrl") is not None:
+                cfg["imageBaseUrl"] = str(body["imageBaseUrl"]).strip()
+            if body.get("imageApiKey"):
+                cfg["imageApiKey"] = str(body["imageApiKey"]).strip()
+        else:
+            cfg["imageBaseUrl"] = cfg.get("baseUrl", "")
+            cfg["imageApiKey"] = cfg.get("apiKey", "")
         sc.save_config(cfg)
-        return self._json({"ok": True, "hasKey": bool(cfg.get("apiKey"))})
+        return self._json({"ok": True, **sc.config_status(cfg)})
 
     def _test(self, body):
         try:
@@ -150,9 +189,23 @@ class Handler(BaseHTTPRequestHandler):
                 json_mode=False,
                 max_tokens=20,
             )
-            return self._json({"ok": True, "reply": (reply or "").strip()[:40]})
         except sc.LLMError as e:
             return self._json({"ok": False, "error": str(e)})
+        cfg = sc.load_config()
+        if not sc.config_status(cfg)["imageReady"]:
+            return self._json({"ok": False, "error": "尚未配置完整的图像服务（Base URL、API Key 和图像模型）"}, 400)
+        model = cfg.get("imageModel", "")
+        probe = sc.probe_model_shutdown(cfg)
+        warning = sc.image_model_warning(model) or sc.model_lifecycle_warning(model, probe)
+        return self._json(
+            {
+                "ok": True,
+                "reply": (reply or "").strip()[:40],
+                "imageModelWarning": warning,
+                "modelProbe": probe,
+                "imageReady": sc.config_status(cfg)["imageReady"],
+            }
+        )
 
     def _plan(self, body):
         story = sc.plan_story(
@@ -162,7 +215,7 @@ class Handler(BaseHTTPRequestHandler):
             body.get("extra", ""),
         )
         story["createdAt"] = time.strftime("%Y-%m-%d %H:%M:%S")
-        return self._json({"ok": True, "story": story})
+        return self._json({"ok": True, "story": story, "quality": sc.validate_story(story)})
 
     def _draw(self, body):
         story = body.get("story") or {}
@@ -181,20 +234,64 @@ class Handler(BaseHTTPRequestHandler):
         )
 
         # 视觉锚点：第 1 格当定妆照，后续格做 image-to-image 参考
-        ref_path = None
-        ref = str(body.get("refUrl") or "")
-        if ref.startswith("/data/"):
-            ref_path = safe_join(DATA_DIR, ref[len("/data/"):])
+        raw_ref_urls = body.get("refUrls")
+        if raw_ref_urls is None:
+            raw_ref_urls = []
+        elif not isinstance(raw_ref_urls, list):
+            return self._json({"ok": False, "code": "INVALID_REFERENCE_URLS", "error": "refUrls 必须是数组"}, 400)
 
-        url, anchored = sc.generate_image(prompt, name, ref_path=ref_path)
-        return self._json({"ok": True, "url": url, "prompt": prompt, "anchored": anchored})
+        normalized_urls = []
+        seen_urls = set()
+        for value in raw_ref_urls:
+            if not isinstance(value, str):
+                return self._json({"ok": False, "code": "INVALID_REFERENCE_URL", "error": "参考图 URL 必须是字符串"}, 400)
+            ref = value.strip()
+            if not ref or ref in seen_urls:
+                continue
+            seen_urls.add(ref)
+            normalized_urls.append(ref)
+
+        legacy_ref = body.get("refUrl")
+        if not normalized_urls and legacy_ref:
+            if not isinstance(legacy_ref, str):
+                return self._json({"ok": False, "code": "INVALID_REFERENCE_URL", "error": "参考图 URL 必须是字符串"}, 400)
+            legacy_ref = legacy_ref.strip()
+            if legacy_ref:
+                normalized_urls = [legacy_ref]
+
+        ref_paths = []
+        for ref in normalized_urls:
+            if not ref.startswith("/data/"):
+                return self._json({"ok": False, "code": "INVALID_REFERENCE_URL", "error": "参考图必须位于 /data/ 目录"}, 400)
+            path = safe_join(DATA_DIR, ref[len("/data/"):])
+            if not path or not os.path.isfile(path):
+                return self._json({"ok": False, "code": "REFERENCE_NOT_FOUND", "error": "参考图不存在或路径越界：%s" % ref}, 400)
+            ref_paths.append(path)
+
+        draw_args = {
+            "ref_paths": ref_paths,
+            "reference_urls": normalized_urls,
+            "return_details": True,
+        }
+        details = sc.generate_image(prompt, name, **draw_args)
+        response = {
+            "ok": True,
+            "url": details["url"],
+            "prompt": prompt,
+            "anchored": details["anchored"],
+            "cached": details["cached"],
+            "referencesUsed": details["referencesUsed"],
+        }
+        if details.get("notes"):
+            response["notes"] = details["notes"]
+        return self._json(response)
 
     def _recompute(self, body):
         story = body.get("story") or {}
         if not isinstance(story.get("panels"), list) or not story["panels"]:
             return self._json({"ok": False, "error": "缺少分镜数据"}, 400)
         sc.recompute_story(story)
-        return self._json({"ok": True, "story": story})
+        return self._json({"ok": True, "story": story, "quality": sc.validate_story(story)})
 
 
     def _control(self, body):
@@ -202,11 +299,82 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(story.get("panels"), list) or not story["panels"]:
             return self._json({"ok": False, "error": "缺少分镜数据"}, 400)
         control = sc.build_control_story(story)
-        return self._json({"ok": True, "story": control})
+        return self._json({"ok": True, "story": control, "quality": sc.validate_story(control)})
 
     def _branch(self, body):
         data = sc.plan_branch(body.get("story") or {}, body.get("branch") or {})
         return self._json({"ok": True, **data})
+
+    # ------------------------------------------------------------ 历史作品
+    def _save_history(self, body):
+        story = body.get("story") or {}
+        if not isinstance(story.get("panels"), list) or not story["panels"]:
+            return self._json({"ok": False, "error": "没有可保存的分镜数据"}, 400)
+        if story.get("_demo"):
+            return self._json({"ok": False, "error": "演示作品无需保存到历史"}, 400)
+        hid = re.sub(r"[^0-9A-Za-z_-]", "", str(story.get("_historyId") or ""))
+        if not hid:
+            hid = "h%s%03d" % (time.strftime("%Y%m%d%H%M%S"), int(time.time() * 1000) % 1000)
+        saved_at = time.strftime("%Y-%m-%d %H:%M:%S")
+        story = json.loads(json.dumps(story, ensure_ascii=False))  # 深拷贝，避免改动请求体
+        for panel in story.get("panels") or []:
+            if isinstance(panel, dict):
+                for key in ("_state", "_error", "_notes"):
+                    panel.pop(key, None)
+        branch_done = story.get("_branchDone")
+        if isinstance(branch_done, dict):
+            for panel in branch_done.get("panels") or []:
+                if isinstance(panel, dict):
+                    for key in ("_state", "_error", "_notes"):
+                        panel.pop(key, None)
+        story["_historyId"] = hid
+        story["savedAt"] = saved_at
+        os.makedirs(HISTORY_DIR, exist_ok=True)
+        file_path = safe_join(HISTORY_DIR, hid + ".json")
+        if not file_path:
+            return self._json({"ok": False, "error": "非法的历史记录 ID"}, 400)
+        with open(file_path, "w", encoding="utf-8") as f:
+            json.dump({"id": hid, "savedAt": saved_at, "story": story}, f, ensure_ascii=False, indent=1)
+        return self._json({"ok": True, "id": hid, "savedAt": saved_at})
+
+    def _delete_history(self, body):
+        hid = re.sub(r"[^0-9A-Za-z_-]", "", str(body.get("id") or ""))
+        file_path = safe_join(HISTORY_DIR, hid + ".json") if hid else None
+        if not file_path or not os.path.isfile(file_path):
+            return self._json({"ok": False, "error": "历史记录不存在"}, 404)
+        os.remove(file_path)
+        return self._json({"ok": True})
+
+
+def history_list():
+    """扫描 data/history/*.json，按保存时间倒序返回摘要（不含完整剧本）。"""
+    if not os.path.isdir(HISTORY_DIR):
+        return []
+    items = []
+    for name in os.listdir(HISTORY_DIR):
+        if not name.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(HISTORY_DIR, name), "r", encoding="utf-8") as f:
+                data = json.load(f)
+            story = data.get("story") or {}
+            panels = story.get("panels") or []
+            thumb = next((p.get("image") for p in panels if isinstance(p, dict) and p.get("image")), "")
+            items.append({
+                "id": data.get("id") or name[:-5],
+                "title": story.get("title") or "未命名作品",
+                "style": story.get("style") or "japanese",
+                "withCards": bool(story.get("withCards")),
+                "panelCount": len(panels),
+                "imageCount": sum(1 for p in panels if isinstance(p, dict) and p.get("image")),
+                "hasBranch": bool(story.get("_branchDone")),
+                "thumb": thumb,
+                "savedAt": data.get("savedAt") or "",
+            })
+        except Exception:
+            continue
+    items.sort(key=lambda x: x["savedAt"], reverse=True)
+    return items
 
 
 def load_demo():

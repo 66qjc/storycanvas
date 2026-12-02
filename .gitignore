@@ -2,6 +2,8 @@
 config.json
 # 运行时生成的图片
 data/gen/
+# 本地历史作品记录
+data/history/
 # Python
 __pycache__/
 *.pyc
